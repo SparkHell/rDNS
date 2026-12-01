@@ -1,4 +1,9 @@
-use crate::{resolver::Engine, tls::TlsState};
+use crate::{
+    buffer_pool::WireBufferPool,
+    resolver::Engine,
+    tls::TlsState,
+    udp_pktinfo::{enable_pktinfo, recv_with_pktinfo, send_with_pktinfo},
+};
 use anyhow::Result;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -9,15 +14,17 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 pub async fn udp(engine: Arc<Engine>, socket: UdpSocket) -> Result<()> {
+    enable_pktinfo(&socket);
     let socket = Arc::new(socket);
     let limit = Arc::new(Semaphore::new(256));
     let mut buffer = [0u8; 4096];
     loop {
-        let (length, peer) = socket.recv_from(&mut buffer).await?;
+        let (length, peer, meta) = recv_with_pktinfo(&socket, &mut buffer).await?;
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             continue;
         };
-        let packet = buffer[..length].to_vec();
+        let mut packet = WireBufferPool::global().acquire();
+        packet.extend_from_slice(&buffer[..length]);
         let engine = engine.clone();
         let socket = socket.clone();
         tokio::spawn(async move {
@@ -29,7 +36,7 @@ pub async fn udp(engine: Arc<Engine>, socket: UdpSocket) -> Result<()> {
                         .map(|query| query.max_payload().max(512) as usize)
                         .unwrap_or(512);
                     if answer.len() <= max_len {
-                        let _ = socket.send_to(&answer, peer).await;
+                        let _ = send_with_pktinfo(&socket, &answer, peer, meta).await;
                     } else if let Ok(mut message) = hickory_proto::op::Message::from_vec(&answer) {
                         message.metadata.truncation = true;
                         message.answers.clear();
@@ -38,7 +45,7 @@ pub async fn udp(engine: Arc<Engine>, socket: UdpSocket) -> Result<()> {
                         if let Ok(short) = message.to_vec()
                             && short.len() <= max_len
                         {
-                            let _ = socket.send_to(&short, peer).await;
+                            let _ = send_with_pktinfo(&socket, &short, peer, meta).await;
                         }
                     }
                 }
@@ -105,12 +112,13 @@ async fn dns_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut message = WireBufferPool::global().acquire();
     loop {
         let length = match tokio::time::timeout(Duration::from_secs(30), stream.read_u16()).await {
             Ok(Ok(length)) if length > 0 => length as usize,
             _ => return Ok(()),
         };
-        let mut message = vec![0u8; length];
+        message.resize(length, 0);
         tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut message)).await??;
         let response = engine.answer(&message, peer, protocol).await?;
         anyhow::ensure!(

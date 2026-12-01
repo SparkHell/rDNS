@@ -1,4 +1,4 @@
-use crate::store::{Rule, RuleInput};
+use crate::{domain_trie::DomainTrie, store::{Rule, RuleInput}};
 use anyhow::{Context, Result};
 use hickory_proto::{
     op::{Message, Query},
@@ -7,6 +7,7 @@ use hickory_proto::{
         rdata::{A, AAAA, CNAME, TXT},
     },
 };
+use regex::{RegexSet, RegexSetBuilder};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -19,25 +20,21 @@ use tokio::{
 
 #[derive(Default)]
 pub(super) struct DomainFilter {
-    suffixes: HashSet<String>,
-    wildcards: HashSet<String>,
+    suffixes: DomainTrie,
+    wildcards: DomainTrie,
 }
 
 impl DomainFilter {
     fn insert(&mut self, name: String) {
         if let Some(suffix) = name.strip_prefix("*.") {
-            self.wildcards.insert(suffix.to_owned());
+            self.wildcards.insert(suffix);
         } else {
-            self.suffixes.insert(name);
+            self.suffixes.insert(&name);
         }
     }
 
     fn matches(&self, domain: &str) -> bool {
-        matches_domain(&self.suffixes, domain)
-            || (!self.wildcards.is_empty()
-                && domain
-                    .split_once('.')
-                    .is_some_and(|(_, suffix)| matches_domain(&self.wildcards, suffix)))
+        self.suffixes.matches_suffix(domain) || self.wildcards.matches_strict_subdomain(domain)
     }
 }
 
@@ -53,16 +50,18 @@ pub(super) struct Policy {
     wild_local: HashMap<String, Vec<Rule>>,
     allow: DomainFilter,
     block: DomainFilter,
-    subscription_blocks: HashSet<String>,
+    subscription_blocks: DomainTrie,
     imported_exact: HashMap<String, (i64, bool)>,
     imported_suffix: HashMap<String, (i64, bool)>,
     imported_patterns: Vec<(i64, bool, regex::Regex)>,
+    imported_pattern_set: Option<RegexSet>,
     forward: Vec<(String, SocketAddr)>,
 }
 
 impl Policy {
     pub(super) fn compile(rules: Vec<Rule>, domains: Vec<String>) -> Result<Self> {
         let mut policy = Self::default();
+        let mut raw_patterns: Vec<(i64, bool, String, regex::Regex)> = Vec::new();
         for rule in rules {
             if let Some(match_type) = rule.filter_match.as_deref() {
                 let block = rule.kind == "block";
@@ -74,8 +73,9 @@ impl Policy {
                         policy.imported_suffix.insert(rule.domain, (rule.id, block));
                     }
                     _ => {
-                        let pattern = imported_domain_pattern(match_type, &rule.domain)?;
-                        policy.imported_patterns.push((rule.id, block, pattern));
+                        let expr = imported_domain_expression(match_type, &rule.domain)?;
+                        let pattern = domain_regex(&expr).context("域名正则无效或超出编译限制")?;
+                        raw_patterns.push((rule.id, block, expr, pattern));
                     }
                 }
                 continue;
@@ -110,10 +110,23 @@ impl Policy {
                 _ => {}
             }
         }
-        policy.subscription_blocks.extend(domains);
-        policy
-            .imported_patterns
-            .sort_unstable_by_key(|rule| std::cmp::Reverse(rule.0));
+        for domain in &domains {
+            policy.subscription_blocks.insert(domain);
+        }
+        raw_patterns.sort_unstable_by_key(|rule| std::cmp::Reverse(rule.0));
+        if !raw_patterns.is_empty() {
+            let exprs: Vec<&str> = raw_patterns.iter().map(|r| r.2.as_str()).collect();
+            policy.imported_pattern_set = RegexSetBuilder::new(exprs)
+                .case_insensitive(true)
+                .size_limit(32 * 1024 * 1024)
+                .dfa_size_limit(32 * 1024 * 1024)
+                .build()
+                .ok();
+        }
+        policy.imported_patterns = raw_patterns
+            .into_iter()
+            .map(|(id, block, _, regex)| (id, block, regex))
+            .collect();
         policy.forward.sort_by_key(|(domain, _)| {
             let wildcard = domain.strip_prefix("*.");
             std::cmp::Reverse((wildcard.unwrap_or(domain).len(), wildcard.is_some()))
@@ -162,13 +175,24 @@ impl Policy {
                 suffix = parent;
             }
         }
-        for (id, block, pattern) in &self.imported_patterns {
-            if latest.is_some_and(|current| current.0 >= *id) {
-                break;
+        if let Some(set) = &self.imported_pattern_set {
+            // `imported_patterns` is sorted by descending `id`, so the smallest
+            // matching index in `RegexSet` has the highest precedence.
+            if let Some(idx) = set.matches(domain).into_iter().next() {
+                let (id, block, _) = &self.imported_patterns[idx];
+                if latest.is_none_or(|current| current.0 < *id) {
+                    latest = Some((*id, *block));
+                }
             }
-            if pattern.is_match(domain) {
-                latest = Some((*id, *block));
-                break;
+        } else {
+            for (id, block, pattern) in &self.imported_patterns {
+                if latest.is_some_and(|current| current.0 >= *id) {
+                    break;
+                }
+                if pattern.is_match(domain) {
+                    latest = Some((*id, *block));
+                    break;
+                }
             }
         }
         if let Some((_, block)) = latest {
@@ -183,7 +207,8 @@ impl Policy {
         } else if self.block.matches(domain) {
             Some(FilterDecision::Block("blacklist"))
         } else {
-            matches_domain(&self.subscription_blocks, domain)
+            self.subscription_blocks
+                .matches_suffix(domain)
                 .then_some(FilterDecision::Block("subscription"))
         }
     }
@@ -257,6 +282,7 @@ pub(crate) fn normalize_domain(domain: &str) -> Result<String> {
     Ok(domain)
 }
 
+#[cfg(test)]
 pub(crate) fn matches_domain(set: &HashSet<String>, domain: &str) -> bool {
     let mut remaining = domain;
     loop {
@@ -359,7 +385,7 @@ pub(crate) fn domain_regex(expression: &str) -> Result<regex::Regex> {
         .build()?)
 }
 
-fn imported_domain_pattern(kind: &str, pattern: &str) -> Result<regex::Regex> {
+fn imported_domain_expression(kind: &str, pattern: &str) -> Result<String> {
     anyhow::ensure!(!pattern.is_empty(), "请填写匹配表达式");
     match kind {
         "DOMAIN-WILDCARD" => {
@@ -370,11 +396,16 @@ fn imported_domain_pattern(kind: &str, pattern: &str) -> Result<regex::Regex> {
                         .all(|byte| byte.is_ascii_alphanumeric() || b".-*?".contains(&byte)),
                 "通配符域名只支持字母、数字、点、连字符、* 和 ?"
             );
-            domain_regex(&format!(r"\A(?:{})\z", domain_glob(pattern)))
+            Ok(format!(r"\A(?:{})\z", domain_glob(pattern)))
         }
-        "DOMAIN-REGEX" => domain_regex(pattern).context("域名正则无效或超出编译限制"),
+        "DOMAIN-REGEX" => Ok(pattern.to_owned()),
         _ => anyhow::bail!("未知的域名匹配类型"),
     }
+}
+
+fn imported_domain_pattern(kind: &str, pattern: &str) -> Result<regex::Regex> {
+    let expr = imported_domain_expression(kind, pattern)?;
+    domain_regex(&expr).context("域名正则无效或超出编译限制")
 }
 
 pub fn parse_imported_filters(text: &str) -> Result<Vec<ImportedFilter>> {

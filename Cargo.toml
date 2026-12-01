@@ -19,6 +19,7 @@ hex = "0.4"
 hickory-proto = "=0.26.3"
 hickory-resolver = { version = "=0.26.3", features = ["recursor", "dnssec-ring", "tokio"] }
 ipnet = { version = "2", features = ["serde"] }
+libc = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "rustls-native-certs"] }
 moka = { version = "0.12", features = ["sync"] }
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
@@ -47,3 +48,7 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 strip = true
 lto = true
 codegen-units = 1
+
+[[bench]]
+name = "hotpath"
+harness = false

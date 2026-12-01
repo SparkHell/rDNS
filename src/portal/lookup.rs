@@ -155,6 +155,7 @@ pub(crate) async fn run(
         "domain": name.to_utf8(), "qtype": type_label(qtype),
         "duration_ms": result.duration_ms,
         "block_reason": result.block_reason,
+        "trace": result.trace,
         "response": DnsResponse::from(&response)
     })))
 }

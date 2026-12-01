@@ -1,13 +1,17 @@
 mod access;
 mod adguard;
 mod api;
+mod buffer_pool;
 mod cache;
 mod config;
+mod domain_trie;
 mod features;
 mod geoip;
 mod gfwlist;
+mod metrics;
 mod portal;
 mod query_log;
+mod rate_limit;
 mod resolver;
 mod root_zone;
 mod runtime;
@@ -15,6 +19,7 @@ mod service;
 mod store;
 mod tls;
 mod transport;
+mod udp_pktinfo;
 mod upstream;
 
 use anyhow::{Context, Result};

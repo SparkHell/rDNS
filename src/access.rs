@@ -1,4 +1,7 @@
-use crate::geoip::GeoLocation;
+use crate::{
+    geoip::GeoLocation,
+    rate_limit::{RateLimitSettings, RateLimiter},
+};
 use anyhow::{Result, ensure};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,7 @@ pub struct AccessSettings {
     // Unknown covers private/reserved addresses and missing XDB results.
     pub allow_unknown: bool,
     pub trusted_proxies: Vec<String>,
+    pub rate_limit: RateLimitSettings,
 }
 
 impl Default for AccessSettings {
@@ -50,6 +54,7 @@ impl Default for AccessSettings {
             regions: Vec::new(),
             allow_unknown: false,
             trusted_proxies: vec!["127.0.0.1/32".into(), "::1/128".into()],
+            rate_limit: RateLimitSettings::default(),
         }
     }
 }
@@ -58,10 +63,12 @@ pub struct AccessPolicy {
     pub settings: AccessSettings,
     networks: Vec<IpNet>,
     proxies: Vec<IpNet>,
+    rate_limiter: RateLimiter,
 }
 
 impl AccessPolicy {
     pub fn compile(mut settings: AccessSettings) -> Result<Self> {
+        settings.rate_limit.validate()?;
         ensure!(
             settings.cidrs.len() <= 1000 && settings.trusted_proxies.len() <= 100,
             "too many CIDRs"
@@ -87,11 +94,21 @@ impl AccessPolicy {
         );
         settings.cidrs = networks.iter().map(ToString::to_string).collect();
         settings.trusted_proxies = proxies.iter().map(ToString::to_string).collect();
+        let rate_limiter = RateLimiter::new(&settings.rate_limit);
         Ok(Self {
             settings,
             networks,
             proxies,
+            rate_limiter,
         })
+    }
+
+    pub fn allow_rate(&self, ip: IpAddr, user_id: Option<i64>) -> bool {
+        self.rate_limiter.allow(canonical_ip(ip), user_id)
+    }
+
+    pub fn rate_limit_stats(&self) -> (u64, u64) {
+        self.rate_limiter.stats()
     }
 
     pub fn decide(&self, ip: IpAddr, location: &GeoLocation) -> Result<(), &'static str> {

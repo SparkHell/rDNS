@@ -1,3 +1,4 @@
+use crate::domain_trie::DomainTrie;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use regex::{Regex, RegexSet, RegexSetBuilder};
@@ -59,8 +60,12 @@ impl RulesBuilder {
         };
         let (wildcard_set, wildcards) = compile(self.wildcards);
         let (expression_set, expressions) = compile(self.expressions);
+        let mut domain_trie = DomainTrie::default();
+        for domain in &self.domains {
+            domain_trie.insert(domain);
+        }
         Rules {
-            domains: self.domains,
+            domains: domain_trie,
             wildcard_set,
             wildcards,
             expression_set,
@@ -71,7 +76,7 @@ impl RulesBuilder {
 
 #[derive(Default)]
 struct Rules {
-    domains: HashSet<String>,
+    domains: DomainTrie,
     wildcard_set: RegexSet,
     wildcards: Vec<Regex>,
     expression_set: RegexSet,
@@ -79,15 +84,8 @@ struct Rules {
 }
 impl Rules {
     fn matches(&self, domain: &str) -> bool {
-        let mut suffix = domain;
-        loop {
-            if self.domains.contains(suffix) {
-                return true;
-            }
-            match suffix.split_once('.') {
-                Some((_, next)) => suffix = next,
-                None => break,
-            }
+        if self.domains.matches_suffix(domain) {
+            return true;
         }
         if self.wildcard_set.is_match(domain) || self.wildcards.iter().any(|r| r.is_match(domain)) {
             return true;

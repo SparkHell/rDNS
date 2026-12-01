@@ -52,6 +52,7 @@ pub fn admin_router(state: ApiState) -> Router {
         .route("/api/v1/me/password", post(change_password))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/metrics", get(metrics))
+        .route("/metrics", get(metrics))
         .route("/api/v1/logs", get(logs))
         .route("/api/v1/clients", get(clients).put(update_clients))
         .route(
@@ -355,6 +356,8 @@ async fn metrics(
             }
         }
     }
+    let (rate_allowed, rate_rejected) = state.engine.features.current.load().access.rate_limit_stats();
+    crate::metrics::DnsMetrics::global().render_prometheus(&mut out, rate_allowed, rate_rejected);
     Ok((
         [(
             header::CONTENT_TYPE,

@@ -26,7 +26,9 @@ use hickory_resolver::{
 };
 use policy::{FilterDecision, Policy, answer_local, forward};
 pub use policy::{ImportedFilter, parse_filter_list, parse_imported_filters};
-pub(crate) use policy::{domain_glob, domain_regex, matches_domain, normalize_domain};
+pub(crate) use policy::{domain_glob, domain_regex, normalize_domain};
+#[cfg(test)]
+pub(crate) use policy::matches_domain;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -34,10 +36,18 @@ use std::{
 };
 pub use warmup::CacheJobInput;
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct TraceStep {
+    pub stage: &'static str,
+    pub matched: bool,
+    pub detail: String,
+}
+
 pub(crate) struct QueryAnswer {
     pub wire: Vec<u8>,
     pub block_reason: Option<&'static str>,
     pub duration_ms: f64,
+    pub trace: Vec<TraceStep>,
 }
 
 pub(crate) fn record_type_label(kind: RecordType) -> String {
@@ -192,7 +202,7 @@ impl Engine {
         user_id: Option<i64>,
     ) -> Result<Vec<u8>> {
         Ok(self
-            .answer_with_diagnostics(wire, peer, protocol, user_id, false)
+            .answer_internal(wire, peer, protocol, user_id, false, false)
             .await?
             .wire)
     }
@@ -205,7 +215,21 @@ impl Engine {
         user_id: Option<i64>,
         test_adguard: bool,
     ) -> Result<QueryAnswer> {
+        self.answer_internal(wire, peer, protocol, user_id, test_adguard, true)
+            .await
+    }
+
+    async fn answer_internal(
+        self: &Arc<Self>,
+        wire: &[u8],
+        peer: SocketAddr,
+        protocol: &str,
+        user_id: Option<i64>,
+        test_adguard: bool,
+        capture_trace: bool,
+    ) -> Result<QueryAnswer> {
         let started = Instant::now();
+        let mut trace = Vec::new();
         let request = Message::from_vec(wire).context("invalid DNS message")?;
         let mut response = response(&request, ResponseCode::NoError);
         if request.metadata.message_type != MessageType::Query
@@ -217,6 +241,7 @@ impl Engine {
                 wire: response.to_vec()?,
                 block_reason: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                trace,
             });
         }
         let query = request.queries[0].clone();
@@ -226,6 +251,7 @@ impl Engine {
                 wire: response.to_vec()?,
                 block_reason: None,
                 duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+                trace,
             });
         }
         let domain = if query.name().is_root() {
@@ -242,6 +268,16 @@ impl Engine {
         let runtime = self.features.current.load_full();
         let location = runtime.geo.lookup(crate::access::canonical_ip(peer.ip()));
         let access = runtime.access.decide(peer.ip(), &location);
+        if capture_trace {
+            trace.push(TraceStep {
+                stage: "access",
+                matched: access.is_err(),
+                detail: match access {
+                    Ok(()) => "allowed".into(),
+                    Err(reason) => format!("denied:{reason}"),
+                },
+            });
+        }
         let personal = match user_id.filter(|_| access.is_ok()) {
             Some(user) => query_policy(&self.store, user, &domain).await?,
             None => Some((
@@ -263,11 +299,36 @@ impl Engine {
             response.metadata.response_code = ResponseCode::Refused;
             outcome = reason;
             block_reason = Some(reason);
+        } else if !runtime.access.allow_rate(peer.ip(), user_id) {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "rate_limit",
+                    matched: true,
+                    detail: "exceeded".into(),
+                });
+            }
+            response.metadata.response_code = ResponseCode::Refused;
+            outcome = "rate_limited";
+            block_reason = Some("rate_limited");
         } else if inactive {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "account",
+                    matched: true,
+                    detail: "inactive".into(),
+                });
+            }
             response.metadata.response_code = ResponseCode::Refused;
             outcome = "refused";
             block_reason = Some("inactive_account");
         } else if let Some(records) = policy.local_records(&domain) {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "local_record",
+                    matched: true,
+                    detail: format!("{} record(s)", records.len()),
+                });
+            }
             answer_local(
                 &mut response,
                 &query,
@@ -282,10 +343,24 @@ impl Engine {
             )?;
             outcome = "local";
         } else if let Some(FilterDecision::Block(reason)) = filter {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "policy_filter",
+                    matched: true,
+                    detail: format!("block:{reason}"),
+                });
+            }
             response.metadata.response_code = ResponseCode::NXDomain;
             outcome = "blocked";
             block_reason = Some(reason);
         } else if forward_target.is_none() && !personal_records.is_empty() {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "personal_record",
+                    matched: true,
+                    detail: format!("{} record(s)", personal_records.len()),
+                });
+            }
             answer_local(
                 &mut response,
                 &query,
@@ -302,12 +377,26 @@ impl Engine {
         } else if preferences.adguard
             && runtime.settings.adguard.enabled
             && filter != Some(FilterDecision::Allow)
-            && self.features.ads.load().blocks(&domain)
+            && self.features.ads.load().blocks_query(&domain, Some(&kind))
         {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "adguard",
+                    matched: true,
+                    detail: "blocked".into(),
+                });
+            }
             response.metadata.response_code = ResponseCode::NXDomain;
             outcome = "blocked";
             block_reason = Some("adguard");
         } else if let Some(upstream) = forward_target {
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "conditional_forward",
+                    matched: true,
+                    detail: upstream.to_string(),
+                });
+            }
             let _foreground = self.begin_foreground(true);
             let budget = Duration::from_millis(runtime.settings.resolution.timeout_ms);
             match tokio::time::timeout(budget, forward(wire, &request, upstream)).await {
@@ -332,6 +421,24 @@ impl Engine {
             let gfw = preferences.gfwlist
                 && runtime.settings.gfwlist.enabled
                 && self.features.list.load().matches(&domain);
+            if capture_trace {
+                if filter == Some(FilterDecision::Allow) {
+                    trace.push(TraceStep {
+                        stage: "policy_filter",
+                        matched: true,
+                        detail: "allow".into(),
+                    });
+                }
+                trace.push(TraceStep {
+                    stage: "gfwlist",
+                    matched: gfw,
+                    detail: if gfw {
+                        format!("route:{}", runtime.settings.gfwlist.group)
+                    } else {
+                        "miss".into()
+                    },
+                });
+            }
             match self
                 .cache_lookup(&runtime, &request, gfw, true)
                 .await
@@ -377,9 +484,24 @@ impl Engine {
                     outcome = "timeout";
                 }
             }
+            if capture_trace {
+                trace.push(TraceStep {
+                    stage: "upstream_resolution",
+                    matched: true,
+                    detail: match &selected_upstream {
+                        Some(up) => format!("{outcome} via {up}"),
+                        None => outcome.to_owned(),
+                    },
+                });
+            }
         }
         let wire = response.to_vec()?;
         let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+        crate::metrics::DnsMetrics::global().record(
+            protocol,
+            outcome,
+            response.metadata.response_code,
+        );
         if let Err(error) = self.store.query_log.push(crate::query_log::QueryLogEntry {
             at: chrono::Utc::now().to_rfc3339(),
             user_id,
@@ -402,6 +524,7 @@ impl Engine {
             wire,
             block_reason,
             duration_ms,
+            trace,
         })
     }
     async fn routed_lookup(

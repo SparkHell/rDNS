@@ -23,6 +23,20 @@ pub struct DohServer {
     pub bootstrap_ips: Vec<IpAddr>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseSelection {
+    /// First valid DNS response wins immediately.
+    Fastest,
+    /// Positive answers win immediately; negative answers wait up to 100ms for a positive answer.
+    #[default]
+    Balanced,
+    /// Positive answers win immediately; negative answers wait for all concurrent attempts.
+    PreferPositive,
+    /// Positive answers win immediately; negative answers require two confirmations.
+    Consensus,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroupSettings {
@@ -32,6 +46,8 @@ pub struct GroupSettings {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub proxy: String,
     pub timeout_ms: u64,
+    pub concurrent: bool,
+    pub selection: ResponseSelection,
 }
 impl Default for GroupSettings {
     fn default() -> Self {
@@ -41,6 +57,8 @@ impl Default for GroupSettings {
             use_proxy: false,
             proxy: String::new(),
             timeout_ms: 3000,
+            concurrent: false,
+            selection: ResponseSelection::default(),
         }
     }
 }
@@ -94,6 +112,19 @@ pub fn validate_https(value: &str) -> Result<reqwest::Url> {
             && url.password().is_none()
             && url.fragment().is_none(),
         "HTTPS URL required; credentials and fragments are not allowed"
+    );
+    Ok(url)
+}
+
+pub fn validate_upstream_url(value: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(value).context("invalid upstream URL")?;
+    ensure!(
+        matches!(url.scheme(), "https" | "tls" | "quic")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "upstream URL must use https://, tls://, or quic:// without credentials or fragments"
     );
     Ok(url)
 }
@@ -191,9 +222,25 @@ pub(crate) async fn bounded_body(response: reqwest::Response, limit: usize) -> R
     Ok(body)
 }
 
+enum EndpointTransport {
+    Doh(reqwest::Client),
+    Dot {
+        host: String,
+        port: u16,
+        bootstrap: Vec<IpAddr>,
+        tls: Arc<rustls::ClientConfig>,
+    },
+    Doq {
+        host: String,
+        port: u16,
+        bootstrap: Vec<IpAddr>,
+        quic: quinn::ClientConfig,
+    },
+}
+
 struct Endpoint {
     url: String,
-    client: reqwest::Client,
+    transport: EndpointTransport,
     requests: AtomicU64,
     failures: AtomicU64,
     cooldown_until: AtomicU64,
@@ -201,11 +248,13 @@ struct Endpoint {
 
 pub struct DohGroup {
     pub name: String,
-    endpoints: Vec<Endpoint>,
+    endpoints: Vec<Arc<Endpoint>>,
     next: AtomicU64,
     cache_namespace: String,
     cache: Arc<PersistentCache>,
     timeout: Duration,
+    concurrent: bool,
+    selection: ResponseSelection,
 }
 
 impl DohGroup {
@@ -231,27 +280,65 @@ impl DohGroup {
         );
         let mut endpoints = Vec::new();
         for server in &settings.servers {
-            let url = validate_https(&server.url)?;
+            let url = validate_upstream_url(&server.url)?;
             ensure!(server.bootstrap_ips.len() <= 16, "too many bootstrap IPs");
-            let mut builder = http_client(config, &settings.proxy)?
-                .timeout(Duration::from_millis(settings.timeout_ms))
-                .pool_idle_timeout(Duration::from_secs(90));
-            if !server.bootstrap_ips.is_empty() {
-                let port = url.port_or_known_default().unwrap_or(443);
-                let addresses: Vec<_> = server
-                    .bootstrap_ips
-                    .iter()
-                    .map(|ip| SocketAddr::new(*ip, port))
-                    .collect();
-                builder = builder.resolve_to_addrs(url.host_str().unwrap(), &addresses);
-            }
-            endpoints.push(Endpoint {
+            let host = url.host_str().unwrap().to_owned();
+            let transport = match url.scheme() {
+                "https" => {
+                    let mut builder = http_client(config, &settings.proxy)?
+                        .timeout(Duration::from_millis(settings.timeout_ms))
+                        .pool_idle_timeout(Duration::from_secs(90));
+                    if !server.bootstrap_ips.is_empty() {
+                        let port = url.port_or_known_default().unwrap_or(443);
+                        let addresses: Vec<_> = server
+                            .bootstrap_ips
+                            .iter()
+                            .map(|ip| SocketAddr::new(*ip, port))
+                            .collect();
+                        builder = builder.resolve_to_addrs(&host, &addresses);
+                    }
+                    EndpointTransport::Doh(builder.build()?)
+                }
+                "tls" => {
+                    ensure!(
+                        settings.proxy.is_empty(),
+                        "tls:// upstream does not support HTTP/SOCKS proxy"
+                    );
+                    let port = url.port().unwrap_or(853);
+                    let tls = build_tls_client_config(config, &[b"dot"])?;
+                    EndpointTransport::Dot {
+                        host,
+                        port,
+                        bootstrap: server.bootstrap_ips.clone(),
+                        tls: Arc::new(tls),
+                    }
+                }
+                "quic" => {
+                    ensure!(
+                        settings.proxy.is_empty(),
+                        "quic:// upstream does not support HTTP/SOCKS proxy"
+                    );
+                    let port = url.port().unwrap_or(853);
+                    let tls = build_tls_client_config(config, &[b"doq"])?;
+                    let quic = quinn::ClientConfig::new(Arc::new(
+                        quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
+                    ));
+                    EndpointTransport::Doq {
+                        host,
+                        port,
+                        bootstrap: server.bootstrap_ips.clone(),
+                        quic,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            endpoints.push(Arc::new(Endpoint {
                 url: server.url.clone(),
-                client: builder.build()?,
+                transport,
                 requests: AtomicU64::new(0),
                 failures: AtomicU64::new(0),
                 cooldown_until: AtomicU64::new(0),
-            });
+            }));
         }
         let cache_namespace = hex::encode(Sha256::digest(serde_json::to_vec(settings)?));
         Ok(Arc::new(Self {
@@ -261,11 +348,23 @@ impl DohGroup {
             cache_namespace,
             cache,
             timeout: Duration::from_millis(settings.timeout_ms),
+            concurrent: settings.concurrent,
+            selection: settings.selection,
         }))
     }
 
     pub fn status(&self) -> serde_json::Value {
-        serde_json::json!({"name":self.name,"servers":self.endpoints.iter().map(|e| serde_json::json!({"url":e.url,"requests":e.requests.load(Ordering::Relaxed),"failures":e.failures.load(Ordering::Relaxed),"cooldown_until":e.cooldown_until.load(Ordering::Relaxed)})).collect::<Vec<_>>()})
+        serde_json::json!({
+            "name": self.name,
+            "concurrent": self.concurrent,
+            "selection": self.selection,
+            "servers": self.endpoints.iter().map(|e| serde_json::json!({
+                "url": e.url,
+                "requests": e.requests.load(Ordering::Relaxed),
+                "failures": e.failures.load(Ordering::Relaxed),
+                "cooldown_until": e.cooldown_until.load(Ordering::Relaxed)
+            })).collect::<Vec<_>>()
+        })
     }
 
     async fn exchange(&self, request: DnsRequest) -> Result<DnsResponse> {
@@ -273,6 +372,7 @@ impl DohGroup {
         message.metadata.recursion_desired = true;
         message.metadata.authentic_data = false;
         let question = message.queries.clone();
+        let op_code = message.metadata.op_code;
         let id = message.metadata.id;
         message.metadata.id = 0;
         let wire = message.to_vec()?;
@@ -287,68 +387,66 @@ impl DohGroup {
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) as usize % self.endpoints.len();
         let now = chrono::Utc::now().timestamp() as u64;
-        let mut candidates: Vec<_> = (0..self.endpoints.len())
-            .map(|i| &self.endpoints[(start + i) % self.endpoints.len()])
+        let mut candidates: Vec<Arc<Endpoint>> = (0..self.endpoints.len())
+            .map(|i| self.endpoints[(start + i) % self.endpoints.len()].clone())
             .collect();
         candidates.sort_by_key(|e| e.cooldown_until.load(Ordering::Relaxed) > now);
+
+        if self.concurrent && candidates.len() > 1 {
+            let active: Vec<Arc<Endpoint>> = candidates
+                .iter()
+                .filter(|e| e.cooldown_until.load(Ordering::Relaxed) <= now)
+                .cloned()
+                .collect();
+            let chosen = if active.is_empty() {
+                candidates
+            } else {
+                active
+            };
+            let mut tasks = tokio::task::JoinSet::new();
+            for endpoint in chosen {
+                let wire = wire.clone();
+                let question = question.clone();
+                let timeout = self.timeout;
+                tasks.spawn(async move {
+                    endpoint.requests.fetch_add(1, Ordering::Relaxed);
+                    match tokio::time::timeout(
+                        timeout,
+                        query_endpoint(&endpoint, wire, &question, op_code, id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(answer)) => {
+                            endpoint.cooldown_until.store(0, Ordering::Relaxed);
+                            Ok(answer)
+                        }
+                        Ok(Err(err)) => {
+                            endpoint.failures.fetch_add(1, Ordering::Relaxed);
+                            endpoint.cooldown_until.store(now + 30, Ordering::Relaxed);
+                            Err(err)
+                        }
+                        Err(_) => {
+                            endpoint.failures.fetch_add(1, Ordering::Relaxed);
+                            endpoint.cooldown_until.store(now + 30, Ordering::Relaxed);
+                            anyhow::bail!("DoH endpoint timed out")
+                        }
+                    }
+                });
+            }
+            if let Some(answer) = select_concurrent_response(tasks, self.selection).await {
+                if !bypass {
+                    self.cache.insert(&key, &answer).await;
+                }
+                return Ok(answer);
+            }
+            anyhow::bail!("all DoH servers in group '{}' failed", self.name)
+        }
+
         let attempt_timeout =
             (self.timeout / candidates.len() as u32).max(Duration::from_millis(25));
         for endpoint in candidates {
             endpoint.requests.fetch_add(1, Ordering::Relaxed);
-            let attempt = async {
-                let response = endpoint
-                    .client
-                    .post(&endpoint.url)
-                    .header("Content-Type", "application/dns-message")
-                    .header("Accept", "application/dns-message")
-                    .body(wire.clone())
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                ensure!(
-                    response
-                        .headers()
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| v.split(';').next().unwrap_or("").trim()
-                            == "application/dns-message"),
-                    "upstream did not return a DNS message"
-                );
-                let age = response
-                    .headers()
-                    .get("age")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .unwrap_or(0);
-                let bytes = bounded_body(response, 65535).await?;
-                let mut answer = Message::from_vec(&bytes)?;
-                for record in answer
-                    .answers
-                    .iter_mut()
-                    .chain(answer.authorities.iter_mut())
-                    .chain(answer.additionals.iter_mut())
-                {
-                    record.ttl = record.ttl.saturating_sub(age);
-                }
-                ensure!(
-                    answer.metadata.message_type == MessageType::Response
-                        && answer.metadata.op_code == message.metadata.op_code
-                        && answer.metadata.id == 0
-                        && answer.queries == question
-                        && !answer.metadata.truncation,
-                    "upstream DNS response mismatch"
-                );
-                ensure!(
-                    matches!(
-                        answer.metadata.response_code,
-                        ResponseCode::NoError | ResponseCode::NXDomain
-                    ),
-                    "upstream DNS error"
-                );
-                answer.metadata.id = id;
-                answer.metadata.authentic_data = false;
-                Ok::<_, anyhow::Error>(DnsResponse::from_message(answer)?)
-            };
+            let attempt = query_endpoint(&endpoint, wire.clone(), &question, op_code, id);
             if let Ok(Ok(answer)) = tokio::time::timeout(attempt_timeout, attempt).await {
                 endpoint.cooldown_until.store(0, Ordering::Relaxed);
                 if !bypass {
@@ -413,5 +511,337 @@ impl DnsHandle for DohHandle {
                 .map_err(|e| NetError::from(e.to_string()))
         })
         .boxed()
+    }
+}
+
+fn build_tls_client_config(config: &Config, alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let Some(path) = &config.subscription_ca {
+        let bytes = std::fs::read(path)?;
+        for cert in rustls_pemfile::certs(&mut std::io::Cursor::new(bytes)) {
+            roots.add(cert?)?;
+        }
+    }
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = alpn.iter().map(|v| v.to_vec()).collect();
+    Ok(tls)
+}
+
+async fn resolve_target_addr(
+    host: &str,
+    port: u16,
+    bootstrap: &[IpAddr],
+) -> Result<SocketAddr> {
+    if let Some(ip) = bootstrap.first() {
+        return Ok(SocketAddr::new(*ip, port));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((host, port))
+        .await?
+        .next()
+        .context("upstream hostname resolved to no addresses")
+}
+
+async fn query_endpoint(
+    endpoint: &Endpoint,
+    wire: Vec<u8>,
+    question: &[hickory_proto::op::Query],
+    op_code: hickory_proto::op::OpCode,
+    id: u16,
+) -> Result<DnsResponse> {
+    let (bytes, age) = match &endpoint.transport {
+        EndpointTransport::Doh(client) => {
+            let response = client
+                .post(&endpoint.url)
+                .header("Content-Type", "application/dns-message")
+                .header("Accept", "application/dns-message")
+                .body(wire)
+                .send()
+                .await?
+                .error_for_status()?;
+            ensure!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.split(';').next().unwrap_or("").trim()
+                        == "application/dns-message"),
+                "upstream did not return a DNS message"
+            );
+            let age = response
+                .headers()
+                .get("age")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+            (bounded_body(response, 65535).await?, age)
+        }
+        EndpointTransport::Dot {
+            host,
+            port,
+            bootstrap,
+            tls,
+        } => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let addr = resolve_target_addr(host, *port, bootstrap).await?;
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                .map_err(|_| anyhow::anyhow!("invalid DoT server name"))?;
+            let connector = tokio_rustls::TlsConnector::from(tls.clone());
+            let mut stream = connector.connect(server_name, tcp).await?;
+            ensure!(wire.len() <= u16::MAX as usize, "DNS query too large");
+            stream.write_u16(wire.len() as u16).await?;
+            stream.write_all(&wire).await?;
+            stream.flush().await?;
+            let len = stream.read_u16().await? as usize;
+            ensure!(len > 0 && len <= 65535, "invalid DoT response length");
+            let mut buf = vec![0u8; len];
+            stream.read_exact(&mut buf).await?;
+            (buf, 0)
+        }
+        EndpointTransport::Doq {
+            host,
+            port,
+            bootstrap,
+            quic,
+        } => {
+            use tokio::io::AsyncWriteExt;
+            let addr = resolve_target_addr(host, *port, bootstrap).await?;
+            let bind = if addr.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            let mut client = quinn::Endpoint::client(bind.parse()?)?;
+            client.set_default_client_config(quic.clone());
+            let conn = client.connect(addr, host)?.await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            ensure!(wire.len() <= u16::MAX as usize, "DNS query too large");
+            send.write_u16(wire.len() as u16).await?;
+            send.write_all(&wire).await?;
+            send.finish()?;
+            let frame = recv.read_to_end(65537).await?;
+            conn.close(0u32.into(), b"done");
+            ensure!(
+                frame.len() > 2
+                    && u16::from_be_bytes([frame[0], frame[1]]) as usize == frame.len() - 2,
+                "invalid DoQ response frame"
+            );
+            (frame[2..].to_vec(), 0)
+        }
+    };
+
+    let mut answer = Message::from_vec(&bytes)?;
+    for record in answer
+        .answers
+        .iter_mut()
+        .chain(answer.authorities.iter_mut())
+        .chain(answer.additionals.iter_mut())
+    {
+        record.ttl = record.ttl.saturating_sub(age);
+    }
+    ensure!(
+        answer.metadata.message_type == MessageType::Response
+            && answer.metadata.op_code == op_code
+            && answer.metadata.id == 0
+            && answer.queries == question
+            && !answer.metadata.truncation,
+        "upstream DNS response mismatch"
+    );
+    ensure!(
+        matches!(
+            answer.metadata.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain
+        ),
+        "upstream DNS error"
+    );
+    answer.metadata.id = id;
+    answer.metadata.authentic_data = false;
+    Ok(DnsResponse::from_message(answer)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseClass {
+    Positive,
+    NxDomain,
+    NoData,
+}
+
+fn classify_response(response: &DnsResponse) -> ResponseClass {
+    if response.response_code == ResponseCode::NoError && !response.answers.is_empty() {
+        ResponseClass::Positive
+    } else if response.response_code == ResponseCode::NXDomain {
+        ResponseClass::NxDomain
+    } else {
+        ResponseClass::NoData
+    }
+}
+
+const BALANCED_NEGATIVE_GRACE: Duration = Duration::from_millis(100);
+const CONSENSUS_NEGATIVE_VOTES: usize = 2;
+
+async fn select_concurrent_response(
+    mut tasks: tokio::task::JoinSet<Result<DnsResponse>>,
+    mode: ResponseSelection,
+) -> Option<DnsResponse> {
+    let mut best_negative: Option<DnsResponse> = None;
+    let mut nxdomain_votes = 0usize;
+    let mut nodata_votes = 0usize;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_result = if let Some(deadline) = grace_deadline {
+            match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+                Ok(item) => item,
+                Err(_) => return best_negative,
+            }
+        } else {
+            tasks.join_next().await
+        };
+
+        let Some(joined) = next_result else {
+            return best_negative;
+        };
+        let Ok(Ok(response)) = joined else {
+            continue;
+        };
+        let class = classify_response(&response);
+        if mode == ResponseSelection::Fastest || class == ResponseClass::Positive {
+            return Some(response);
+        }
+        match class {
+            ResponseClass::NxDomain => nxdomain_votes += 1,
+            ResponseClass::NoData => nodata_votes += 1,
+            ResponseClass::Positive => unreachable!(),
+        }
+        best_negative = Some(response);
+        match mode {
+            ResponseSelection::Balanced => {
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(tokio::time::Instant::now() + BALANCED_NEGATIVE_GRACE);
+                }
+            }
+            ResponseSelection::Consensus => {
+                if nxdomain_votes >= CONSENSUS_NEGATIVE_VOTES
+                    || nodata_votes >= CONSENSUS_NEGATIVE_VOTES
+                {
+                    return best_negative;
+                }
+            }
+            ResponseSelection::PreferPositive | ResponseSelection::Fastest => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::rr::{Name, RData, Record, rdata::A};
+    use std::net::Ipv4Addr;
+
+    fn sample_response(rcode: ResponseCode, with_answer: bool) -> DnsResponse {
+        let mut msg = Message::response(1, hickory_proto::op::OpCode::Query);
+        msg.metadata.response_code = rcode;
+        if with_answer {
+            msg.add_answer(Record::from_rdata(
+                Name::from_ascii("example.com.").unwrap(),
+                60,
+                RData::A(A(Ipv4Addr::new(93, 184, 216, 34))),
+            ));
+        }
+        DnsResponse::from_message(msg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn balanced_waits_for_positive_over_fast_negative() {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(sample_response(ResponseCode::NXDomain, false))
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(sample_response(ResponseCode::NoError, true))
+        });
+        let selected = select_concurrent_response(set, ResponseSelection::Balanced)
+            .await
+            .expect("response");
+        assert_eq!(selected.response_code, ResponseCode::NoError);
+        assert_eq!(selected.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fastest_takes_first_negative_immediately() {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(sample_response(ResponseCode::NXDomain, false))
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(sample_response(ResponseCode::NoError, true))
+        });
+        let selected = select_concurrent_response(set, ResponseSelection::Fastest)
+            .await
+            .expect("response");
+        assert_eq!(selected.response_code, ResponseCode::NXDomain);
+    }
+
+    #[tokio::test]
+    async fn consensus_returns_early_on_two_negative_votes() {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(sample_response(ResponseCode::NXDomain, false))
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(sample_response(ResponseCode::NXDomain, false))
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(sample_response(ResponseCode::NoError, true))
+        });
+        let started = tokio::time::Instant::now();
+        let selected = select_concurrent_response(set, ResponseSelection::Consensus)
+            .await
+            .expect("response");
+        assert_eq!(selected.response_code, ResponseCode::NXDomain);
+        assert!(started.elapsed() < Duration::from_millis(120));
+    }
+
+    #[test]
+    fn validates_doh_dot_and_doq_upstream_urls() {
+        assert!(validate_upstream_url("https://1.1.1.1/dns-query").is_ok());
+        assert!(validate_upstream_url("tls://dns.quad9.net:853").is_ok());
+        assert!(validate_upstream_url("quic://dns.adguard-dns.com:853").is_ok());
+        assert!(validate_upstream_url("http://1.1.1.1/dns-query").is_err());
+        assert!(validate_upstream_url("tls://user:pass@dns.quad9.net:853").is_err());
+    }
+
+    #[tokio::test]
+    async fn prefer_positive_waits_for_slow_positive() {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(sample_response(ResponseCode::NXDomain, false))
+        });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(130)).await;
+            Ok(sample_response(ResponseCode::NoError, true))
+        });
+        let selected = select_concurrent_response(set, ResponseSelection::PreferPositive)
+            .await
+            .expect("response");
+        assert_eq!(selected.response_code, ResponseCode::NoError);
+        assert_eq!(selected.answers.len(), 1);
     }
 }
