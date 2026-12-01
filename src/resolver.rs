@@ -24,11 +24,11 @@ use hickory_resolver::{
         DnssecConfig, DnssecPolicy, QNameMinimization, Recursor, RecursorError, RecursorOptions,
     },
 };
+#[cfg(test)]
+pub(crate) use policy::matches_domain;
 use policy::{FilterDecision, Policy, answer_local, forward};
 pub use policy::{ImportedFilter, parse_filter_list, parse_imported_filters};
 pub(crate) use policy::{domain_glob, domain_regex, normalize_domain};
-#[cfg(test)]
-pub(crate) use policy::matches_domain;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,

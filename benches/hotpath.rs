@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 #[path = "../src/buffer_pool.rs"]
 mod buffer_pool;
@@ -14,12 +14,7 @@ use domain_trie::DomainTrie;
 use hickory_proto::op::ResponseCode;
 use metrics::DnsMetrics;
 use rate_limit::{RateLimitSettings, RateLimiter};
-use std::{
-    collections::HashSet,
-    hint::black_box,
-    net::IpAddr,
-    time::Instant,
-};
+use std::{collections::HashSet, hint::black_box, net::IpAddr, time::Instant};
 
 fn run_bench(name: &str, iterations: u64, mut f: impl FnMut(u64)) {
     // Warmup

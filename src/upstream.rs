@@ -533,11 +533,7 @@ fn build_tls_client_config(config: &Config, alpn: &[&[u8]]) -> Result<rustls::Cl
     Ok(tls)
 }
 
-async fn resolve_target_addr(
-    host: &str,
-    port: u16,
-    bootstrap: &[IpAddr],
-) -> Result<SocketAddr> {
+async fn resolve_target_addr(host: &str, port: u16, bootstrap: &[IpAddr]) -> Result<SocketAddr> {
     if let Some(ip) = bootstrap.first() {
         return Ok(SocketAddr::new(*ip, port));
     }
@@ -572,8 +568,9 @@ async fn query_endpoint(
                     .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.split(';').next().unwrap_or("").trim()
-                        == "application/dns-message"),
+                    .is_some_and(
+                        |v| v.split(';').next().unwrap_or("").trim() == "application/dns-message"
+                    ),
                 "upstream did not return a DNS message"
             );
             let age = response

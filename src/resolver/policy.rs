@@ -1,4 +1,7 @@
-use crate::{domain_trie::DomainTrie, store::{Rule, RuleInput}};
+use crate::{
+    domain_trie::DomainTrie,
+    store::{Rule, RuleInput},
+};
 use anyhow::{Context, Result};
 use hickory_proto::{
     op::{Message, Query},

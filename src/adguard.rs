@@ -318,6 +318,7 @@ impl Rules {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn blocks(&self, name: &str) -> bool {
         self.blocks_query(name, None)
     }
@@ -415,16 +416,14 @@ fn split_modifiers(rule: &str) -> Option<(&str, bool, Option<DnsTypeConstraint>)
     for part in modifier_str.split(',').map(str::trim) {
         if part.eq_ignore_ascii_case("important") {
             important = true;
-        } else if let Some(spec) = part
-            .strip_prefix("dnstype=")
-            .or_else(|| part.strip_prefix("DNSTYPE="))
-        {
+        } else {
+            let spec = part
+                .strip_prefix("dnstype=")
+                .or_else(|| part.strip_prefix("DNSTYPE="))?;
             if dnstype.is_some() {
                 return None;
             }
             dnstype = Some(DnsTypeConstraint::parse(spec)?);
-        } else {
-            return None;
         }
     }
     Some((base, important, dnstype))

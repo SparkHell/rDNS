@@ -356,7 +356,13 @@ async fn metrics(
             }
         }
     }
-    let (rate_allowed, rate_rejected) = state.engine.features.current.load().access.rate_limit_stats();
+    let (rate_allowed, rate_rejected) = state
+        .engine
+        .features
+        .current
+        .load()
+        .access
+        .rate_limit_stats();
     crate::metrics::DnsMetrics::global().render_prometheus(&mut out, rate_allowed, rate_rejected);
     Ok((
         [(
