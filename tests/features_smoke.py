@@ -238,8 +238,8 @@ def run():
                 return cookie, portal_call('me', cookie=cookie)[0]['path']
             member_cookie, member_path = register_portal('policy-member')
             other_cookie, other_path = register_portal('other-member')
-            def personal(name, path=member_path):
-                return doh(query(name), forwarded='127.0.0.1', path=path)
+            def personal(name, path=member_path, *, qtype=1):
+                return doh(query(name, qtype), forwarded='127.0.0.1', path=path)
             def preferences(adguard=False, gfwlist=False):
                 values = dict(adguard=adguard, gfwlist=gfwlist)
                 assert portal_call('dns-settings', values, member_cookie, 'PUT')[0] == values
@@ -665,7 +665,7 @@ DOMAIN-REGEX,^api[0-9]{1,2}\.pattern\.test$,DIRECT
             })
             save()
             adguard = api(base, '/adguard/refresh', {}, token)['adguard']
-            assert (adguard['count'], adguard['exceptions'], adguard['skipped']) == (4,3,2)
+            assert (adguard['count'], adguard['exceptions'], adguard['skipped']) == (5, 3, 1), adguard
             assert rcode(personal('child.ad.test')) == 0
             preferences(adguard=True, gfwlist=True)
             assert rcode(personal('child.ad.test')) == 3
@@ -680,7 +680,8 @@ DOMAIN-REGEX,^api[0-9]{1,2}\.pattern\.test$,DIRECT
             assert rcode(personal('badpixel-metrics.test')) == 0
             assert rcode(personal('pixel-okay.test')) == 0
             assert rcode(personal('safe1.pixel-metrics.test')) == 0
-            assert rcode(personal('limited.test')) == 0
+            assert rcode(personal('limited.test', qtype=1)) == 3
+            assert rcode(personal('limited.test', qtype=28)) == 0
             server.resources['/hosts'] = b'invalid'
             expect_http_error(502, lambda: api(base,'/adguard/refresh',{},token))
             assert rcode(personal('tracker.test')) == 3
